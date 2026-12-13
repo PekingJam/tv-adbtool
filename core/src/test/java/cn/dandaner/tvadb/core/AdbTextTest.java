@@ -86,20 +86,34 @@ public class AdbTextTest {
     }
 
     @Test
-    public void signatureVerifiesAgainstPublicKey() throws Exception {
+    public void signatureFollowsAdbScheme() throws Exception {
         var key = AdbKey.generate();
         var token = new byte[20];
         for (int i = 0; i < token.length; i++) token[i] = (byte) i;
         byte[] signature = key.sign(token);
+        assertEquals("2048 位密钥的签名长度", 256, signature.length);
 
         var crt = (java.security.interfaces.RSAPrivateCrtKey)
             java.security.KeyFactory.getInstance("RSA")
                 .generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(key.pkcs8()));
-        var publicKey = java.security.KeyFactory.getInstance("RSA").generatePublic(
-            new java.security.spec.RSAPublicKeySpec(crt.getModulus(), crt.getPublicExponent()));
-        var verifier = java.security.Signature.getInstance("SHA1withRSA");
-        verifier.initVerify(publicKey);
-        verifier.update(token);
-        assertTrue(verifier.verify(signature));
+        var recovered = new java.math.BigInteger(1, signature)
+            .modPow(crt.getPublicExponent(), crt.getModulus()).toByteArray();
+
+        // 去掉 BigInteger 的符号位，补齐到密钥长度
+        int offset = recovered.length == 257 ? 1 : 0;
+        var block = new byte[256];
+        System.arraycopy(recovered, offset, block, 256 - (recovered.length - offset), recovered.length - offset);
+
+        assertEquals("PKCS#1 v1.5 签名块前缀", 0x00, block[0] & 0xFF);
+        assertEquals(0x01, block[1] & 0xFF);
+        assertEquals("0xFF 填充之后是 0x00 分隔符", 0x00, block[220] & 0xFF);
+
+        // 关键点：adbd 把 token 本身当摘要，不再做一次 SHA-1
+        var tail = java.util.Arrays.copyOfRange(block, 256 - 20, 256);
+        org.junit.Assert.assertArrayEquals(token, tail);
+        var prefix = java.util.Arrays.copyOfRange(block, 256 - 20 - 15, 256 - 20);
+        assertEquals(java.util.HexFormat.of().formatHex(new byte[]{0x30, 0x21, 0x30, 0x09, 0x06,
+            0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14}),
+            java.util.HexFormat.of().formatHex(prefix));
     }
 }

@@ -94,6 +94,7 @@ public final class AdbConnection implements Closeable {
         var in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 64 * 1024));
         var out = socket.getOutputStream();
         var hello = "host::".getBytes(StandardCharsets.UTF_8);
+        trace("send CNXN payload=" + hello.length);
         sendRaw(out, A_CNXN, VERSION, MAX_DATA, hello, 0, hello.length);
 
         var deadline = System.currentTimeMillis() + timeoutMs;
@@ -115,6 +116,8 @@ public final class AdbConnection implements Closeable {
                     ? "电视关掉了连接：授权没通过，重试时记得在电视上点「允许 USB 调试」"
                     : "电视提前关闭了连接");
             }
+            trace("recv cmd=" + name(packet.command) + " arg0=" + packet.arg0
+                + " arg1=" + packet.arg1 + " len=" + packet.data.length);
             if (packet.command == A_CNXN) {
                 socket.setSoTimeout(0);
                 // 用设备给的最大负载，但不要超过我们自己的缓冲上限
@@ -129,6 +132,7 @@ public final class AdbConnection implements Closeable {
                     signed = true;
                     try {
                         var signature = key.sign(packet.data);
+                        trace("send AUTH_SIGNATURE len=" + signature.length);
                         sendRaw(out, A_AUTH, AUTH_SIGNATURE, 0, signature, 0, signature.length);
                     } catch (Exception e) {
                         throw new IOException("生成签名失败：" + e.getMessage(), e);
@@ -137,12 +141,29 @@ public final class AdbConnection implements Closeable {
                     sentKey = true;
                     if (status != null) status.onWaitingApproval();
                     var payload = key.publicKeyPayload();
+                    trace("send AUTH_RSAPUBLICKEY len=" + payload.length);
                     sendRaw(out, A_AUTH, AUTH_RSAPUBLICKEY, 0, payload, 0, payload.length);
                 } else {
                     // 再收到 token 说明电视那边还没点允许，继续等
                     if (status != null) status.onWaitingApproval();
                 }
             }
+        }
+    }
+
+    private static void trace(String message) {
+        if (System.getProperty("tvadb.trace") != null) System.err.println("[adb] " + message);
+    }
+
+    private static String name(int command) {
+        switch (command) {
+            case A_CNXN: return "CNXN";
+            case A_AUTH: return "AUTH";
+            case A_OPEN: return "OPEN";
+            case A_OKAY: return "OKAY";
+            case A_CLSE: return "CLSE";
+            case A_WRTE: return "WRTE";
+            default: return String.format("0x%08x", command);
         }
     }
 

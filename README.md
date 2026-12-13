@@ -30,9 +30,11 @@
 
 - 自己实现 adb 传输层（24 字节报文头 + CNXN/AUTH/OPEN/WRTE/OKAY/CLSE），不依赖
   `adb` 可执行文件、不依赖 Root。
-- ADB 认证：`SHA1withRSA` 签 20 字节 token；被拒后用 `A_AUTH arg0=3` 把公钥按
-  AOSP `android_pubkey` 结构（字数、n0inv、模数小端、rr、指数）发过去，电视弹框由用户确认。
-  编码结果与本机 `adb` 自己生成的 `~/.android/adbkey.pub` 逐字节一致。
+- ADB 认证：把 adbd 发来的 20 字节 token **当作摘要**，拼 SHA-1 的 DigestInfo 后做
+  PKCS#1 v1.5 私钥运算（这就是 AOSP 的 `RSA_sign(NID_sha1, token, 20, …)` 语义；
+  用 JCA 的 `SHA1withRSA` 会多做一次哈希，adbd 会一直拒签、每次都重新弹授权框）。
+  被拒后用 `A_AUTH arg0=3` 把公钥按 AOSP `android_pubkey` 结构（字数、n0inv、模数小端、rr、指数）
+  发过去，电视弹框由用户确认。公钥编码与本机 `adb` 自己生成的 `~/.android/adbkey.pub` 逐字节一致。
 - 安装走 PackageInstaller 会话，APK 内容从 adb 流式 stdin 灌进 `install-write`，
   安装包不用先放到电视上。
 - 中文输入：`am broadcast -a ADB_INPUT_B64 --es msg <base64>` 交给 ADBKeyboard 的
