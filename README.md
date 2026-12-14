@@ -60,6 +60,12 @@ export ANDROID_HOME=~/.local/opt/android/sdk
   用来在电脑上直接验证协议，不依赖手机界面
 - `app/`：Compose 界面（浅色主题、简体中文）
 
+## 第三方组件
+
+- 内置的 `app/src/main/assets/adbkeyboard.apk` 是 [senzhk/ADBKeyBoard](https://github.com/senzhk/ADBKeyBoard)
+  的原版 APK（GPL-2.0），只做原样打包、未修改，用于把中文提交到电视输入框。
+  如果要公开分发本仓库/安装包，请自行评估 GPL-2.0 的合规（附带该项目的许可证与源码链接）。
+
 ## 常见问题
 
 - **连不上**：确认电视 5555 端口开着（`adb connect <ip>:5555` 在电脑上能连）；电视休眠时 adbd
