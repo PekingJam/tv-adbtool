@@ -66,6 +66,10 @@ export ANDROID_HOME=~/.local/opt/android/sdk
   的原版 APK（GPL-2.0），只做原样打包、未修改，用于把中文提交到电视输入框。
   如果要公开分发本仓库/安装包，请自行评估 GPL-2.0 的合规（附带该项目的许可证与源码链接）。
 
+## 许可证
+
+本仓库代码以 MIT 协议发布（见 [LICENSE](LICENSE)）。内置的 ADBKeyboard APK 归其作者所有，遵循 GPL-2.0。
+
 ## 常见问题
 
 - **连不上**：确认电视 5555 端口开着（`adb connect <ip>:5555` 在电脑上能连）；电视休眠时 adbd
