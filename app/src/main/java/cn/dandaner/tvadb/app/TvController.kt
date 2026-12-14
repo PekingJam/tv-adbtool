@@ -13,6 +13,9 @@ import java.io.File
 import java.io.IOException
 import java.util.Base64
 
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+
 /**
  * 全局只有一条 adb 连接：连上就复用，断了下次操作自动重连。
  * 认证密钥存在应用私有目录里，只生成一次 —— 电视上授权一次之后一直有效。
@@ -173,6 +176,38 @@ class TvController(context: Context) {
 
     fun sendText(text: String, useIme: Boolean): String =
         AdbText.send(connection(), text, useIme)
+
+    // ---------------------------------------------------------------- 实时同步
+
+    private val syncExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "tvadb-live-sync").apply { isDaemon = true }
+    }
+    private val syncDispatcher = syncExecutor.asCoroutineDispatcher()
+
+    /** 已经推到电视上的文字（同步基准）。 */
+    @Volatile
+    var lastPushedText: String? = null
+        private set
+
+    fun setSyncBaseline(text: String?) {
+        lastPushedText = text
+    }
+
+    /** 手机 → 电视：只把差异打过去；返回 true 表示做了改动。 */
+    suspend fun livePush(text: String): Boolean = kotlinx.coroutines.withContext(syncDispatcher) {
+        val plan = AdbText.plan(lastPushedText ?: "", text)
+        if (plan.op == AdbText.SyncOp.NONE) return@withContext false
+        AdbText.applyLive(connection(), plan)
+        lastPushedText = text
+        true
+    }
+
+    /** 电视 → 手机：读电视当前输入框的内容，没有输入框返回 null。 */
+    suspend fun liveRead(): String? = kotlinx.coroutines.withContext(syncDispatcher) {
+        val result = runCatching { AdbText.focusedText(connection()) }
+        android.util.Log.d("tvadb-sync", "read -> " + result.getOrNull() + " err=" + result.exceptionOrNull())
+        result.getOrNull()
+    }
 
     fun keyEvent(name: String): String =
         connection().exec(AdbText.keyEventCommand(name), 20_000).trim()

@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -55,6 +56,9 @@ import androidx.compose.ui.unit.sp
 import cn.dandaner.tvadb.core.AdbText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -76,7 +80,10 @@ class AppModel(val controller: TvController) {
     var progress by mutableStateOf<Int?>(null)
     var stage by mutableStateOf("")
     var text by mutableStateOf("")
-    var useIme by mutableStateOf(false)
+    var liveSync by mutableStateOf(false)
+    var remoteSync by mutableStateOf(false)
+    var syncStatus by mutableStateOf("")
+    var pushing by mutableStateOf(false)
     var imeInstalled by mutableStateOf<Boolean?>(null)
     var imeCurrent by mutableStateOf("")
     var picked by mutableStateOf<PickedApk?>(null)
@@ -186,6 +193,58 @@ private fun TvScreen(model: AppModel, pick: () -> Unit) {
 
     LaunchedEffect(model.message) {
         model.message?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show() }
+    }
+
+    // 手机 → 电视：进入同步时以电视现有内容为基准，之后每 250ms 合并一次输入
+    LaunchedEffect(model.liveSync) {
+        if (!model.liveSync) return@LaunchedEffect
+        val remote = withContext(Dispatchers.IO) {
+            runCatching { controller.liveRead() }.getOrNull()
+        }
+        if (remote != null) controller.setSyncBaseline(remote)
+        snapshotFlow { model.text }.debounce(250).collectLatest { text ->
+            if (!model.liveSync) return@collectLatest
+            model.pushing = true
+            try {
+                val changed = withContext(Dispatchers.IO) { controller.livePush(text) }
+                if (changed) model.syncStatus = "已同步 ${text.length} 字"
+            } catch (e: Exception) {
+                model.syncStatus = e.message ?: "同步失败"
+            } finally {
+                model.pushing = false
+            }
+        }
+    }
+
+    // 电视 → 手机：每 2 秒读一次电视输入框，只有「电视上的内容变了」才回填，
+    // 避免把输入框的占位提示文字当成用户输入。
+    LaunchedEffect(model.remoteSync) {
+        var misses = 0
+        var previous: String? = null
+        while (model.remoteSync) {
+            delay(2000)
+            if (!model.remoteSync) break
+            if (model.pushing) continue
+            val remote = withContext(Dispatchers.IO) {
+                runCatching { controller.liveRead() }.getOrNull()
+            }
+            if (remote == null) {
+                misses++
+                if (misses == 3) {
+                    model.syncStatus = "读不到电视输入框：电视上要有一个输入框在焦点上（有的电视没有 uiautomator）"
+                }
+                continue
+            }
+            misses = 0
+            val changed = previous != null && remote != previous
+            android.util.Log.d("tvadb-sync", "pull remote=$remote prev=$previous changed=$changed local=${model.text} pushed=${controller.lastPushedText}")
+            previous = remote
+            if (changed && remote != model.text && remote != controller.lastPushedText) {
+                controller.setSyncBaseline(remote)
+                model.text = remote
+                model.syncStatus = "已接收电视端的修改"
+            }
+        }
     }
 
     Column(
@@ -330,7 +389,7 @@ private fun TvScreen(model: AppModel, pick: () -> Unit) {
                         onClick = {
                             val content = model.text
                             if (content.isBlank()) return@Button
-                            val needsIme = model.useIme || !AdbText.isPlainAscii(content)
+                            val needsIme = model.liveSync || !AdbText.isPlainAscii(content)
                             model.run(scope) {
                                 if (needsIme) {
                                     val current = controller.currentIme()
@@ -341,6 +400,7 @@ private fun TvScreen(model: AppModel, pick: () -> Unit) {
                                     }
                                 }
                                 controller.sendText(content, needsIme)
+                                controller.setSyncBaseline(content)
                                 "已发送到电视"
                             }
                         },
@@ -351,22 +411,70 @@ private fun TvScreen(model: AppModel, pick: () -> Unit) {
                         onClick = {
                             model.run(scope) {
                                 controller.connection().exec(AdbText.clearCommand(), 20_000)
+                                controller.setSyncBaseline("")
+                                model.syncStatus = ""
                                 "已清空电视输入框"
                             }
                         },
                         enabled = !model.busy
                     ) { Text("清空电视输入框") }
                 }
+                HorizontalDivider(color = Color(0xFFF0EAEC))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = model.useIme, onCheckedChange = { model.useIme = it })
+                    Switch(
+                        checked = model.liveSync,
+                        onCheckedChange = { on ->
+                            if (!on) {
+                                model.liveSync = false
+                                model.syncStatus = ""
+                            } else if (model.imeCurrent != AdbText.IME_COMPONENT) {
+                                model.message = "实时同步要让电视的输入法是 ADBKeyboard，先在下面点「安装并启用」"
+                            } else {
+                                model.liveSync = true
+                                model.syncStatus = "正在对齐电视…"
+                            }
+                        }
+                    )
                     Spacer(Modifier.width(8.dp))
                     Column {
-                        Text("通过输入法组件发送", fontSize = 14.sp, color = TextMain)
+                        Text("实时同步（打字即发）", fontSize = 14.sp, color = TextMain)
                         Text(
-                            "中文必须打开；英文可以关掉（走系统 input 命令）",
+                            "边打边发到电视，只传改动的部分；退格/粘贴会整段重发",
                             fontSize = 12.sp, color = TextSub
                         )
                     }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(
+                        checked = model.remoteSync,
+                        onCheckedChange = { on ->
+                            model.remoteSync = on
+                            if (on) model.syncStatus = "正在读取电视输入框…"
+                        }
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("同步电视端的修改", fontSize = 14.sp, color = TextMain)
+                        Text(
+                            "每 2 秒读一次电视输入框；在电视上改字，手机上也会跟着变",
+                            fontSize = 12.sp, color = TextSub
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        model.run(scope) {
+                            val remote = controller.liveRead()
+                                ?: throw IllegalStateException("读不到电视输入框：确认电视上有输入框在焦点上")
+                            controller.setSyncBaseline(remote)
+                            model.text = remote
+                            "已读入电视上的内容"
+                        }
+                    },
+                    enabled = !model.busy
+                ) { Text("立即读入电视内容") }
+                if (model.syncStatus.isNotEmpty()) {
+                    Text(model.syncStatus, fontSize = 12.sp, color = Sakura)
                 }
             }
         }

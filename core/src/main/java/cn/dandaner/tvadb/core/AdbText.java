@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 
 import cn.dandaner.tvadb.core.adb.AdbConnection;
@@ -69,6 +70,102 @@ public final class AdbText {
     /** 单个按键：KEYCODE_BACK / HOME / DPAD_CENTER / ENTER ... */
     public static String keyEventCommand(String keyName) {
         return "input keyevent " + keyName;
+    }
+
+    /** 设备上的 UI dump 文件（读电视当前输入框文字用）。 */
+    public static final String DUMP_PATH = "/sdcard/.tvadb_ui.xml";
+
+    public enum SyncOp { NONE, APPEND, REPLACE }
+
+    /** 实时同步的一步：要么只追加一段，要么清空重发。 */
+    public static final class SyncPlan {
+        public final SyncOp op;
+        public final String text;
+
+        SyncPlan(SyncOp op, String text) {
+            this.op = op;
+            this.text = text;
+        }
+
+        @Override
+        public String toString() {
+            return op + (text.isEmpty() ? "" : "(" + text.length() + ")");
+        }
+    }
+
+    /**
+     * 比较「上一次已经打到电视上的文字」和「手机输入框现在的文字」：
+     * 纯追加就只发新增部分（打字很流畅），其它改动（退格、中间插入、粘贴）清空重发。
+     */
+    public static SyncPlan plan(String previous, String next) {
+        String oldText = previous == null ? "" : previous;
+        String newText = next == null ? "" : next;
+        if (newText.equals(oldText)) return new SyncPlan(SyncOp.NONE, "");
+        if (newText.startsWith(oldText)) {
+            return new SyncPlan(SyncOp.APPEND, newText.substring(oldText.length()));
+        }
+        return new SyncPlan(SyncOp.REPLACE, newText);
+    }
+
+    /** 执行一步同步（只走 ADBKeyboard 的 base64 通道）。 */
+    public static void applyLive(AdbConnection connection, SyncPlan plan) throws IOException {
+        switch (plan.op) {
+            case NONE:
+                return;
+            case APPEND:
+                connection.exec(inputBase64Command(plan.text), 20_000);
+                return;
+            case REPLACE:
+                connection.exec(clearCommand(), 20_000);
+                if (!plan.text.isEmpty()) {
+                    connection.exec(inputBase64Command(plan.text), 20_000);
+                }
+        }
+    }
+
+    /**
+     * 读电视当前聚焦输入框里的文字（uiautomator dump 拿界面树，找 focused 的 EditText）。
+     * 没有输入框、或电视上没有 uiautomator 时返回 null。
+     */
+    public static String focusedText(AdbConnection connection) throws IOException {
+        String output = connection.exec(
+            "uiautomator dump --compressed " + DUMP_PATH + " >/dev/null 2>&1; cat " + DUMP_PATH,
+            25_000
+        );
+        return parseFocusedText(output);
+    }
+
+    static final java.util.regex.Pattern NODE =
+        java.util.regex.Pattern.compile("<node\\b([^>]*)>");
+    static final java.util.regex.Pattern ATTR =
+        java.util.regex.Pattern.compile("([A-Za-z_][A-Za-z0-9_:-]*)=\"([^\"]*)\"");
+
+    static String parseFocusedText(String xml) {
+        if (xml == null || xml.isEmpty()) return null;
+        String focusedValue = null;
+        String fallback = null;
+        var nodes = NODE.matcher(xml);
+        while (nodes.find()) {
+            var attributes = new HashMap<String, String>();
+            var attrs = ATTR.matcher(nodes.group(1));
+            while (attrs.find()) attributes.put(attrs.group(1), attrs.group(2));
+            String type = attributes.getOrDefault("class", "");
+            if (!type.contains("EditText")) continue;
+            String text = decodeEntities(attributes.getOrDefault("text", ""));
+            if ("true".equals(attributes.get("focused"))) {
+                if (focusedValue == null) focusedValue = text;
+            } else if (fallback == null) {
+                fallback = text;
+            }
+        }
+        return focusedValue != null ? focusedValue : fallback;
+    }
+
+    private static String decodeEntities(String text) {
+        if (text.indexOf('&') < 0) return text;
+        return text.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+            .replace("&quot;", "\"").replace("&apos;", "'")
+            .replace("&#10;", "\n").replace("&#13;", "");
     }
 
     /**
